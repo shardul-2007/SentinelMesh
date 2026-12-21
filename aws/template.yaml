@@ -1,0 +1,398 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  SentinelMesh AWS-Native AI Agent Governance Infrastructure
+  Serverless Zero-Trust Policy Engine, RFC 8785 Evidence Vault (S3),
+  Audit Metadata Store (DynamoDB), API Gateway, and CloudWatch Observability.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Deployment environment stage
+  AdminApiKey:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: Administrative key required for privileged /governance/approve operations
+  MstRpcUrl:
+    Type: String
+    Default: https://testnetrpc.mstblockchain.com
+    Description: MST Blockchain Testnet RPC endpoint
+  MstContractAddress:
+    Type: String
+    Default: "0x0539fc70ee18fa936395c8dd6db623af6b43ceca"
+    Description: Verified EvidenceRegistry.sol contract address on MST Testnet
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Timeout: 15
+    MemorySize: 256
+    Tracing: Active
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        ENVIRONMENT: !Ref EnvironmentName
+        AUDIT_TABLE_NAME: !Ref GovernanceAuditTable
+        EVIDENCE_BUCKET_NAME: !Ref EvidenceVaultBucket
+        POWERTOOLS_SERVICE_NAME: sentinelmesh-governance
+        POWERTOOLS_METRICS_NAMESPACE: SentinelMesh/Governance
+        LOG_LEVEL: INFO
+        MST_RPC_URL: !Ref MstRpcUrl
+        MST_CONTRACT_ADDRESS: !Ref MstContractAddress
+
+Resources:
+  # ==========================================================================
+  # 1. Amazon API Gateway (HTTP API with Throttling & Access Logging)
+  # ==========================================================================
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/apigateway/sentinelmesh-${EnvironmentName}
+      RetentionInDays: 30
+
+  GovernanceHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref EnvironmentName
+      CorsConfiguration:
+        AllowOrigins:
+          - "https://sentinelmesh-five.vercel.app"
+          - "http://localhost:3000"
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+          - X-Admin-Key
+        MaxAge: 600
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","method":"$context.httpMethod","path":"$context.path","status":$context.status,"latencyMs":$context.responseLatency,"timestamp":"$context.requestTime"}'
+
+  # ==========================================================================
+  # 2. Amazon DynamoDB — Governance Audit Metadata Store
+  # ==========================================================================
+  GovernanceAuditTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub sentinelmesh-governance-audit-${EnvironmentName}
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: event_id
+          AttributeType: S
+        - AttributeName: agent_id
+          AttributeType: S
+        - AttributeName: policy_decision
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: S
+      KeySchema:
+        - AttributeName: event_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: AgentTimestampIndex
+          KeySchema:
+            - AttributeName: agent_id
+              KeyType: HASH
+            - AttributeName: timestamp
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: DecisionTimestampIndex
+          KeySchema:
+            - AttributeName: policy_decision
+              KeyType: HASH
+            - AttributeName: timestamp
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # ==========================================================================
+  # 3. Amazon S3 — Private Versioned Cryptographic Evidence Vault
+  # ==========================================================================
+  EvidenceVaultBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub sentinelmesh-evidence-vault-${EnvironmentName}-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  EvidenceVaultBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref EvidenceVaultBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnforceTLSOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt EvidenceVaultBucket.Arn
+              - !Sub "${EvidenceVaultBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # ==========================================================================
+  # 4. AWS Lambda Functions (Least-Privilege IAM)
+  # ==========================================================================
+  EvaluateActionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub sentinelmesh-evaluate-${EnvironmentName}
+      CodeUri: .
+      Handler: src/handlers/evaluate.handler
+      Description: Serverless Zero-Trust Policy Evaluation & Verifiable Evidence Pipeline
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt GovernanceAuditTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "${EvidenceVaultBucket.Arn}/evidence/*"
+      Events:
+        EvaluateApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GovernanceHttpApi
+            Path: /governance/evaluate
+            Method: POST
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/evaluate.ts
+
+  ApproveActionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub sentinelmesh-approve-${EnvironmentName}
+      CodeUri: .
+      Handler: src/handlers/approve.handler
+      Description: Privileged Human-in-the-Loop Approval Handler (Admin-Key Protected)
+      Environment:
+        Variables:
+          ADMIN_API_KEY: !Ref AdminApiKey
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt GovernanceAuditTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource: !Sub "${EvidenceVaultBucket.Arn}/evidence/*"
+      Events:
+        ApproveApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GovernanceHttpApi
+            Path: /governance/approve
+            Method: POST
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/approve.ts
+
+  AuditQueryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub sentinelmesh-audit-${EnvironmentName}
+      CodeUri: .
+      Handler: src/handlers/audit.handler
+      Description: Queries Governance Audit Metadata from DynamoDB
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:Scan
+              Resource:
+                - !GetAtt GovernanceAuditTable.Arn
+                - !Sub "${GovernanceAuditTable.Arn}/index/*"
+      Events:
+        AuditApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GovernanceHttpApi
+            Path: /governance/audit
+            Method: GET
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/audit.ts
+
+  HealthCheckFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub sentinelmesh-health-${EnvironmentName}
+      CodeUri: .
+      Handler: src/handlers/health.handler
+      Description: Live AWS Infrastructure & MST Testnet Health Probe
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:DescribeTable
+              Resource: !GetAtt GovernanceAuditTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:ListBucket
+              Resource: !GetAtt EvidenceVaultBucket.Arn
+      Events:
+        HealthApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GovernanceHttpApi
+            Path: /governance/health
+            Method: GET
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/health.ts
+
+  EvidenceVerifyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub sentinelmesh-evidence-verify-${EnvironmentName}
+      CodeUri: .
+      Handler: src/handlers/evidence.handler
+      Description: Retrieves S3 Evidence & Verifies SHA-256 Digest Against DynamoDB & MST Testnet
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt GovernanceAuditTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${EvidenceVaultBucket.Arn}/evidence/*"
+      Events:
+        EvidenceVerifyApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GovernanceHttpApi
+            Path: /governance/evidence/{eventId}
+            Method: GET
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/evidence.ts
+
+  # ==========================================================================
+  # 5. Amazon CloudWatch Dashboard — Governance Observability
+  # ==========================================================================
+  GovernanceCloudWatchDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub SentinelMesh-Governance-${EnvironmentName}
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Policy Decisions (ALLOW / BLOCK / REQUIRE_APPROVAL)",
+                "metrics": [
+                  [ "SentinelMesh/Governance", "DecisionAllow", "service", "sentinelmesh-governance" ],
+                  [ ".", "DecisionBlock", ".", "." ],
+                  [ ".", "DecisionRequireApproval", ".", "." ]
+                ],
+                "stat": "Sum",
+                "period": 300,
+                "region": "${AWS::Region}"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Lambda Invocations, Errors & Latency (ms)",
+                "metrics": [
+                  [ "AWS/Lambda", "Invocations", "FunctionName", "${EvaluateActionFunction}" ],
+                  [ ".", "Errors", ".", "." ],
+                  [ ".", "Duration", ".", ".", { "stat": "p95" } ]
+                ],
+                "period": 300,
+                "region": "${AWS::Region}"
+              }
+            }
+          ]
+        }
+
+Outputs:
+  ApiGatewayUrl:
+    Description: Amazon API Gateway Base URL
+    Value: !Sub "https://${GovernanceHttpApi}.execute-api.${AWS::Region}.amazonaws.com/${EnvironmentName}"
+  AuditTableName:
+    Description: Amazon DynamoDB Audit Metadata Table
+    Value: !Ref GovernanceAuditTable
+  EvidenceBucketName:
+    Description: Amazon S3 Private Evidence Vault Bucket
+    Value: !Ref EvidenceVaultBucket
+  EvaluateFunctionName:
+    Description: AWS Lambda Policy Evaluation Function
+    Value: !Ref EvaluateActionFunction
+  CloudWatchDashboardName:
+    Description: Amazon CloudWatch Dashboard Name
+    Value: !Ref GovernanceCloudWatchDashboard

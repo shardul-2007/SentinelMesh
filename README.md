@@ -161,3 +161,113 @@ SENTINELMESH does **not** assume hardcoded column names. It automatically trims 
 
 - Developed for **PRASUNEX INNOVATHON 2026 — Artificial Intelligence & Machine Learning Track**.
 - Schema compatibility designed to support publicly researched intrusion datasets including **CIC-IDS2017** (Canadian Institute for Cybersecurity) and **UNSW-NB15** (UNSW Canberra Cyber). *(No external dataset files are bundled or claimed as pre-trained unless uploaded and trained by the user.)*
+
+
+---
+
+# SENTINELMESH — WINTER HACKS 2026: AWS-NATIVE AI AGENT GOVERNANCE
+
+> **Live Web Application:** [https://sentinelmesh-five.vercel.app/](https://sentinelmesh-five.vercel.app/)  
+> **AWS Cloud Console View:** [https://sentinelmesh-five.vercel.app/aws-governance](https://sentinelmesh-five.vercel.app/aws-governance)
+
+## 1. Project Overview
+SentinelMesh is a Zero-Trust AI-Agent Governance & Cryptographic Evidence Platform. It sits between autonomous AI agents and sensitive enterprise operations (such as payment workflows, database writes, and credential vaults), evaluating every action before execution and generating verifiable RFC 8785 + SHA-256 audit evidence anchored to the MST Blockchain Testnet and persisted on AWS cloud infrastructure.
+
+## 2. Problem Statement
+Autonomous AI agents can invoke APIs, databases, and financial tools at machine speed. Relying solely on LLM prompt guardrails or mutable local logs leaves organizations vulnerable to prompt injection, unauthorized tool execution, and unverifiable audit trails.
+
+## 3. Solution Architecture
+SentinelMesh enforces deterministic server-side policies (`ALLOW`, `BLOCK`, `REQUIRE_APPROVAL`), generates canonical RFC 8785 JSON + SHA-256 evidence digests, stores canonical evidence in private versioned **Amazon S3**, persists queryable audit metadata in **Amazon DynamoDB** with conditional writes, exposes serverless governance endpoints via **Amazon API Gateway** + **AWS Lambda**, monitors execution with **Amazon CloudWatch**, and anchors digests to `EvidenceRegistry.sol` on **MST Blockchain Testnet**.
+
+## 4. Existing Technology Stack
+- **Frontend & Serverless Gateway:** Next.js 14 (App Router), React 18, TypeScript, Tailwind CSS, deployed on Vercel.
+- **Shared Policy & Crypto Core:** `frontend/src/lib/server/policyCore.ts` (Deterministic Policy Engine + RFC 8785 JCS + SHA-256).
+- **Blockchain:** Solidity 0.8.20 (`EvidenceRegistry.sol`) on MST Testnet (Chain ID `91562037`, Contract `0x0539fc70ee18fa936395c8dd6db623af6b43ceca`; MST Mainnet remains `NOT YET DEPLOYED`).
+- **AI/ML Network Security:** Python, Scikit-learn, Streamlit, and native TypeScript ML modules.
+
+## 5. AWS Services Used
+| AWS Service | Purpose | Implementation Status |
+| :--- | :--- | :--- |
+| **AWS Lambda** | Serverless policy evaluation (`evaluate`), approval (`approve`), audit query (`audit`), health (`health`), and evidence verification (`evidence`) | Implemented in `aws/src/handlers/*` & tested (`10/10` tests); ready for SAM deploy |
+| **Amazon API Gateway** | HTTP API exposing `/governance/evaluate`, `/governance/approve`, `/governance/audit`, `/governance/health`, `/governance/evidence/{eventId}` with throttling & CORS | Defined in `aws/template.yaml`; ready for SAM deploy |
+| **Amazon DynamoDB** | Audit metadata persistence (`event_id` PK + `AgentTimestampIndex` & `DecisionTimestampIndex` GSIs, PITR, conditional writes) | Implemented in `aws/template.yaml`, `aws/src/lib/evidencePipeline.ts`, and `frontend/src/lib/server/awsGovernanceService.ts` |
+| **Amazon S3** | Private, versioned, AES256-encrypted cryptographic evidence vault (`evidence/{eventId}.json`, public access blocked, TLS-only policy) | Implemented in `aws/template.yaml`, `aws/src/lib/evidencePipeline.ts`, and `frontend/src/lib/server/awsGovernanceService.ts` |
+| **Amazon CloudWatch** | Structured JSON logs, EMF custom metrics (`DecisionAllow`, `DecisionBlock`, `DecisionRequireApproval`, `PolicyEvaluationLatencyMs`), and dashboard | Implemented via Lambda Powertools + `AWS::CloudWatch::Dashboard` in `aws/template.yaml` |
+
+## 6. AWS Open-Source Tools Used
+- **AWS SDK for JavaScript v3** (`@aws-sdk/client-dynamodb`, `@aws-sdk/lib-dynamodb`, `@aws-sdk/client-s3`, `@aws-sdk/client-lambda`, `@aws-sdk/client-cloudwatch`)
+- **AWS Serverless Application Model (AWS SAM)** (`aws/template.yaml`)
+- **AWS Lambda Powertools for TypeScript** (`@aws-lambda-powertools/logger`, `@aws-lambda-powertools/metrics`, `@aws-lambda-powertools/tracer`)
+
+## 7. AWS Architecture Diagram
+```text
+AI Agent
+   ↓
+SentinelMesh Zero-Trust Gateway (Next.js / Vercel)
+   ↓
+Amazon API Gateway (HTTP API + Throttling + CORS)
+   ↓
+AWS Lambda — Policy Engine (Shared policyCore.ts)
+   ↓
+ALLOW / BLOCK / REQUIRE APPROVAL
+   ↓
+RFC 8785 + SHA-256 Evidence
+   ↓
+Amazon S3 (Private Versioned Vault) + Amazon DynamoDB (Conditional Audit Store)
+   ↓
+MST Blockchain Testnet Anchoring (EvidenceRegistry.sol)
+
+[Amazon CloudWatch monitors Lambda logs, errors, latency & decision metrics]
+```
+
+## 8. Governance Workflow & 9. Cryptographic Evidence Pipeline
+1. AI agent submits an action (`agent_id`, `action_type`, `resource`, `parameters`).
+2. Gateway / API Gateway validates schema and invokes shared `policyCore.ts`.
+3. Deterministic rules return `ALLOW`, `BLOCK`, or `REQUIRE_APPROVAL` with server-derived risk tier.
+4. Evidence is serialized via RFC 8785 canonical JSON and hashed with SHA-256.
+5. Canonical JSON is written to private Amazon S3 (`evidence/{eventId}.json`).
+6. Audit metadata is written to Amazon DynamoDB with `ConditionExpression: attribute_not_exists(event_id)` to prevent duplicates on retry.
+7. MST Testnet integration anchors/verifies the digest independently (storage succeeds even if blockchain RPC fails).
+8. Dashboard (`/aws-governance` and `/`) displays real service states (`CONNECTED`, `DEGRADED`, `NOT_CONFIGURED`, `ERROR`).
+
+## 10. Security Architecture
+- Least-privilege IAM per Lambda function in `aws/template.yaml`.
+- S3 `PublicAccessBlockConfiguration` enabled (all 4 flags `true`), AES256 encryption, TLS-only bucket policy, bucket versioning enabled.
+- Privileged `POST /governance/approve` requires `X-Admin-Key` authentication; never exposed unauthenticated.
+- AWS credentials are strictly server-side environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) and never bundled into browser code.
+
+## 11. AWS API Documentation
+- `POST /governance/evaluate` — Evaluates AI agent action, persists to S3 + DynamoDB, returns decision + `evidence_hash`.
+- `POST /governance/approve` — Requires `X-Admin-Key` header; approves/rejects `REQUIRE_APPROVAL` events conditionally.
+- `GET /governance/audit?agent_id=...&decision=...` — Queries DynamoDB GSIs.
+- `GET /governance/evidence/{eventId}` — Fetches S3 JSON, recomputes SHA-256, verifies integrity against DynamoDB.
+- `GET /governance/health` — Live probe of DynamoDB `DescribeTable`, S3 `HeadBucket`, and MST Testnet RPC.
+- Next.js Server Endpoint: `GET /api/aws/status` — Real AWS SDK v3 probe for the Vercel dashboard.
+
+## 12. Environment Variables
+See `.env.example`:
+- `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
+- `SENTINEL_API_GATEWAY_URL`, `SENTINEL_LAMBDA_FUNCTION`, `SENTINEL_DYNAMODB_TABLE`, `SENTINEL_S3_BUCKET`
+- `ADMIN_API_KEY` (for SAM `ApproveActionFunction`)
+
+## 13. Local Setup & 14. AWS Deployment Instructions
+```bash
+# 1. Run AWS Serverless Unit & Integration Tests
+cd aws
+npm install
+npm run typecheck
+npm test
+
+# 2. Deploy AWS Infrastructure via AWS SAM (requires AWS CLI + SAM CLI + AWS credentials)
+sam build --template-file template.yaml
+sam deploy --guided --parameter-overrides EnvironmentName=dev AdminApiKey=your-16-char-secret-key
+```
+
+## 15. Testing and Verification
+- **AWS Governance Suite (`aws/tests/governance.test.ts`):** `10/10` tests passing (ALLOW, BLOCK, REQUIRE_APPROVAL, invalid 400, S3 persistence, DynamoDB conditional write duplicate guard, tampered vs intact hash verification, storage failure 502, blockchain failure resilience, API Gateway 400/403/404/200 handling).
+- **Frontend Build (`frontend/`):** Next.js production build & TypeScript check passing across all routes including `/aws-governance` and `/api/aws/status`.
+
+## 16. Limitations and Future Scope
+- **Implemented & Tested:** Shared `policyCore.ts`, AWS SAM IaC (`aws/template.yaml`), 5 Lambda handlers with Powertools + SDK v3, Next.js `awsGovernanceService.ts` + `/api/aws/status`, `/aws-governance` UI, and `10/10` automated tests.
+- **Implemented, Not Yet Deployed to AWS Account:** `aws/template.yaml` has not been deployed to a live AWS account in this environment because AWS CLI, SAM CLI, and AWS credentials are not configured here. The Vercel dashboard honestly reports `NOT_CONFIGURED` until those env vars are provided.
+- **Planned Features:** S3 Object Lock (WORM) compliance mode, Cognito JWT authorizer for API Gateway, and automated CloudWatch SNS alerting.

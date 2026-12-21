@@ -1,0 +1,23 @@
+{
+  "name": "sentinelmesh-aws-governance",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AWS Serverless Application Model (SAM) Lambda handlers & Verifiable Evidence Pipeline for SentinelMesh",
+  "scripts": {
+    "test": "tsc -p tsconfig.test.json && node --test .test-dist/aws/tests/governance.test.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@aws-lambda-powertools/logger": "^2.14.0",
+    "@aws-lambda-powertools/metrics": "^2.14.0",
+    "@aws-lambda-powertools/tracer": "^2.14.0",
+    "@aws-sdk/client-dynamodb": "^3.750.0",
+    "@aws-sdk/client-s3": "^3.750.0",
+    "@aws-sdk/lib-dynamodb": "^3.750.0"
+  },
+  "devDependencies": {
+    "@types/aws-lambda": "^8.10.148",
+    "@types/node": "^20.17.14",
+    "typescript": "^5.7.3"
+  }
+}

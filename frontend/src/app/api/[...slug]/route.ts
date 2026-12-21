@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { backendEngine } from '@/lib/server/backendEngine';
+import { awsGovernanceService } from '@/lib/server/awsGovernanceService';
 
 export const dynamic = 'force-dynamic';
 
@@ -204,6 +205,12 @@ export async function GET(request: NextRequest, { params }: { params: { slug: st
     if (path === 'reports/analytics') {
       const analytics = backendEngine.getSecurityAnalytics();
       return NextResponse.json(analytics, { headers: corsHeaders() });
+    }
+
+    // 11. AWS Cloud Governance Infrastructure Status
+    if (path === 'aws/status') {
+      const awsStatus = await awsGovernanceService.getInfrastructureStatus();
+      return NextResponse.json(awsStatus, { headers: corsHeaders() });
     }
 
     return NextResponse.json({ error: `Route /api/${path} not found` }, { status: 404, headers: corsHeaders() });

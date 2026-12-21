@@ -24,3 +24,8 @@ frontend/.vercel/
 
 .vercel
 .env*
+
+# AWS SAM & Lambda
+aws/node_modules/
+aws/.test-dist/
+aws/.aws-sam/

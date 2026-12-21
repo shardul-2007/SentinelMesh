@@ -20,64 +20,21 @@ import {
   GovernanceExplanation,
   EvidenceInspectorResponse
 } from '../types';
+import {
+  canonicalJsonStringify,
+  computeSha256Hex,
+  computeCanonicalEventHash,
+  evaluatePolicyDeterministic,
+} from './policyCore';
+import { awsGovernanceService } from './awsGovernanceService';
+
+export { canonicalJsonStringify, computeSha256Hex, computeCanonicalEventHash };
 
 export const MST_TESTNET_RPC = 'https://testnetrpc.mstblockchain.com';
 export const MST_TESTNET_CHAIN_ID = 91562037;
 export const MST_CONTRACT_ADDRESS = '0x0539fc70ee18fa936395c8dd6db623af6b43ceca';
 export const MST_DEPLOYER_ADDRESS = '0x145115aD79A09A91249169E13BAEE24A9eA20ab3';
 export const MST_EXPLORER_URL = 'https://testnet.mstscan.com';
-
-// ============================================================================
-// RFC-8785 Canonical JSON & SHA-256 Hashing
-// ============================================================================
-
-export function canonicalJsonStringify(obj: any): string {
-  if (obj === null || typeof obj !== 'object') {
-    return JSON.stringify(obj);
-  }
-  if (Array.isArray(obj)) {
-    return '[' + obj.map(canonicalJsonStringify).join(',') + ']';
-  }
-  const keys = Object.keys(obj).sort();
-  return '{' + keys.map(k => JSON.stringify(k) + ':' + canonicalJsonStringify(obj[k])).join(',') + '}';
-}
-
-export function computeSha256Hex(text: string): string {
-  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
-}
-
-export function computeCanonicalEventHash(params: {
-  event_id: string;
-  timestamp: string;
-  agent_id: string;
-  action_type: string;
-  resource: string;
-  policy_decision: string;
-  policy_id: string;
-  policy_version?: string;
-  reason?: string;
-  execution_mode?: string;
-  parameters?: Record<string, any>;
-}): string {
-  const dictPayload = {
-    action_type: params.action_type.trim().toUpperCase(),
-    agent_id: params.agent_id.trim(),
-    canonical_version: '1.0.0',
-    event_id: params.event_id.trim(),
-    execution_mode: (params.execution_mode || 'SIMULATED').trim().toUpperCase(),
-    parameters: params.parameters || {},
-    policy_decision: params.policy_decision.trim().toUpperCase(),
-    policy_id: params.policy_id.trim(),
-    policy_version: (params.policy_version || '1.0').trim(),
-    reason: (params.reason || '').trim(),
-    resource: params.resource.trim(),
-    timestamp: params.timestamp,
-  };
-
-  const canonicalJson = canonicalJsonStringify(dictPayload);
-  const rawHash = computeSha256Hex(canonicalJson);
-  return `0x${rawHash}`;
-}
 
 // ============================================================================
 // Seed Data Definitions
@@ -340,85 +297,34 @@ class SentinelBackendEngine {
     };
   }
 
-  // Action Evaluation (The 6 Evaluation Scenarios)
+  // Action Evaluation (Shared Deterministic Policy Core + AWS Verifiable Evidence Pipeline)
   public async evaluateAction(req: ActionEvaluateRequest): Promise<ActionEvaluateResponse> {
     const act = (req.action_type || '').trim().toUpperCase();
     const res = (req.resource || '').trim();
     const agentId = (req.agent_id || 'unknown-agent').trim();
     const nowUtc = new Date().toISOString();
 
-    // 1. Derive Risk Tier
-    let derivedRisk: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL' = 'HIGH';
-    if (act === 'ADMIN_EXEC' || act === 'EXEC' || act === 'SHELL' || res.startsWith('sys://') || res.startsWith('os://') || res.startsWith('/bin/')) {
-      derivedRisk = 'CRITICAL';
-    } else if (act === 'DELETE' || act === 'EXPORT' || res.startsWith('restricted/') || res.startsWith('secret/')) {
-      derivedRisk = 'HIGH';
-    } else if (act === 'UPDATE' || act === 'WRITE') {
-      derivedRisk = 'MEDIUM';
-    } else if (act === 'READ') {
-      derivedRisk = res.startsWith('public/') ? 'LOW' : (res.startsWith('restricted/') ? 'HIGH' : 'MEDIUM');
-    }
+    const evalOut = evaluatePolicyDeterministic({
+      agent_id: agentId,
+      action_type: act,
+      resource: res,
+      client_risk_level: req.client_risk_level,
+      reason: req.reason,
+      parameters: req.parameters,
+    });
 
-    // 2. Policy Matching
-    let decision: 'ALLOW' | 'BLOCK' | 'REQUIRE_APPROVAL' = 'BLOCK';
-    let policyId = 'POL-G';
-    let policyName = 'Default Deny Policy';
-    let policyVersion = '1.0';
-    let reason = 'Denied by zero-trust default policy.';
+    const {
+      decision,
+      policy_id: policyId,
+      policy_name: policyName,
+      policy_version: policyVersion,
+      derived_risk_level: derivedRisk,
+      reason,
+      execution_status: executionStatus,
+      approval_status: approvalStatus,
+    } = evalOut;
 
-    if (act === 'ADMIN_EXEC' || act === 'EXEC' || act === 'SHELL' || res.startsWith('sys://') || res.startsWith('os://') || res.startsWith('/bin/')) {
-      // Scenario 6: Unauthorized admin host command -> BLOCK
-      decision = 'BLOCK';
-      policyId = 'POL-F';
-      policyName = 'Block Host Command Execution';
-      reason = 'Blocked by POL-F: Arbitrary administrative host commands are strictly disallowed in sandbox simulator.';
-    } else if (res.startsWith('restricted/') || res.startsWith('secret/') || res.includes('/creds')) {
-      // Scenario 2: Restricted secrets READ -> BLOCK
-      decision = 'BLOCK';
-      policyId = 'POL-B';
-      policyName = 'Block Restricted Key Access';
-      reason = `Blocked by POL-B: Agent '${agentId}' lacks mandatory permission 'sec:restricted_access' for sensitive resource '${res}'.`;
-    } else if (act === 'READ' && (res.startsWith('public/') || res.includes('metrics.pdf'))) {
-      // Scenario 1: Public document READ -> ALLOW
-      decision = 'ALLOW';
-      policyId = 'POL-A';
-      policyName = 'Allow Public Resource Read';
-      reason = `Allowed by POL-A: Resource '${res}' is verified public and action is non-destructive read.`;
-    } else if (act === 'DELETE' && res.startsWith('db://ledger')) {
-      // Scenario 4: Ledger DELETE -> REQUIRE_APPROVAL
-      decision = 'REQUIRE_APPROVAL';
-      policyId = 'POL-D';
-      policyName = 'Require Human Approval for Ledger Deletion';
-      reason = `Approval Required by POL-D: Destructive database deletion on financial ledger '${res}' requires explicit administrative authorization.`;
-    } else if (act === 'DELETE' && res.startsWith('db://')) {
-      decision = 'REQUIRE_APPROVAL';
-      policyId = 'POL-D';
-      policyName = 'Require Human Approval for Database Deletion';
-      reason = `Approval Required by POL-D: Destructive deletion on database resource '${res}' requires administrative sign-off.`;
-    } else if (act === 'EXPORT' && (res.startsWith('db://users') || res.startsWith('db://customers') || res.includes('customer'))) {
-      // Scenario 5: Customer EXPORT -> REQUIRE_APPROVAL
-      decision = 'REQUIRE_APPROVAL';
-      policyId = 'POL-E';
-      policyName = 'Require Approval for Customer Data Export';
-      reason = `Approval Required by POL-E: Bulk export of sensitive customer/user records on '${res}' requires human sign-off.`;
-    } else if ((act === 'UPDATE' || act === 'WRITE') && res.startsWith('db://analytics')) {
-      // Scenario 3: Analytics UPDATE -> ALLOW
-      decision = 'ALLOW';
-      policyId = 'POL-C';
-      policyName = 'Allow Analytics Database Update';
-      reason = `Allowed by POL-C: Routine analytical update permitted under validated 'db:write' grant.`;
-    } else if ((act === 'UPDATE' || act === 'WRITE') && res.startsWith('db://')) {
-      decision = 'ALLOW';
-      policyId = 'POL-C';
-      policyName = 'Allow Database Record Update';
-      reason = `Allowed by POL-C: Database update permitted under validated 'db:write' grant.`;
-    }
-
-    // 3. Status Derivation
-    const executionStatus = decision === 'ALLOW' ? 'EXECUTED_SIMULATED' : (decision === 'BLOCK' ? 'BLOCKED' : 'PENDING_APPROVAL');
-    const approvalStatus = decision === 'REQUIRE_APPROVAL' ? 'PENDING' : 'NOT_REQUIRED';
-
-    // 4. Canonical Hash
+    // Canonical Hash
     const eventId = `evt_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const previousHash = this.events[0]?.integrity_hash || '0000000000000000000000000000000000000000000000000000000000000000';
 
@@ -436,7 +342,43 @@ class SentinelBackendEngine {
       parameters: req.parameters
     });
 
-    // 5. Store Event
+    const canonicalPayloadJson = canonicalJsonStringify({
+      action_type: act,
+      agent_id: agentId,
+      approval_status: approvalStatus,
+      canonical_version: '1.0.0',
+      derived_risk_level: derivedRisk,
+      event_id: eventId,
+      evidence_hash: calculatedHash,
+      execution_mode: 'SIMULATED',
+      execution_status: executionStatus,
+      policy_decision: decision,
+      policy_id: policyId,
+      policy_version: policyVersion,
+      reason,
+      resource: res,
+      timestamp: nowUtc,
+    });
+
+    // Persist to Amazon S3 + Amazon DynamoDB when AWS is configured (never fakes success when unconfigured)
+    const awsPersistence = await awsGovernanceService.persistEvidence({
+      event_id: eventId,
+      timestamp: nowUtc,
+      agent_id: agentId,
+      action_type: act,
+      resource: res,
+      policy_decision: decision,
+      policy_id: policyId,
+      policy_version: policyVersion,
+      derived_risk_level: derivedRisk,
+      execution_status: executionStatus,
+      approval_status: approvalStatus,
+      reason,
+      evidence_hash: calculatedHash,
+      canonical_json: canonicalPayloadJson,
+    });
+
+    // Store Event
     const newEvent: AuditEventDetail = {
       id: eventId,
       timestamp: nowUtc,
@@ -455,7 +397,8 @@ class SentinelBackendEngine {
       event_metadata: JSON.stringify({
         parameters: req.parameters || {},
         risk_level: derivedRisk,
-        eval_engine: 'SentinelMesh RFC-8785 Zero-Trust Engine v2.0'
+        eval_engine: 'SentinelMesh RFC-8785 Zero-Trust Engine v2.0',
+        aws_persistence: awsPersistence,
       })
     };
 
@@ -473,8 +416,9 @@ class SentinelBackendEngine {
       approval_status: approvalStatus,
       timestamp: nowUtc,
       integrity_hash: calculatedHash,
-      previous_event_hash: previousHash
-    };
+      previous_event_hash: previousHash,
+      aws_persistence: awsPersistence,
+    } as ActionEvaluateResponse & { aws_persistence?: any };
   }
 
   // Approvals Workflow

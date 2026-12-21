@@ -40,6 +40,7 @@ import { ApprovalModal } from '@/components/ApprovalModal';
 import { TrustTimeline } from '@/components/TrustTimeline';
 import { IntegrityComparisonView } from '@/components/IntegrityComparisonView';
 import { NetworkHealthIndicator } from '@/components/NetworkHealthIndicator';
+import { AwsInfrastructureStatus } from '@/components/AwsInfrastructureStatus';
 import { api } from '@/lib/api';
 import { useRBAC } from '@/lib/rbac';
 import { DashboardStats, AuditEventDetail, AuditEventSummary, BlockchainStatus, TamperAlert } from '@/lib/types';
@@ -583,6 +584,9 @@ export default function DashboardPage() {
 
         {/* Real-Time MST Network Telemetry */}
         <NetworkHealthIndicator />
+
+        {/* AWS Cloud Governance Infrastructure Status */}
+        <AwsInfrastructureStatus compact={true} />
 
         {/* Visual Trust Timeline */}
         <TrustTimeline 
