@@ -11,3 +11,7 @@ contracts/node_modules/
 contracts/artifacts/
 contracts/cache/
 models/*.joblib
+
+aws/node_modules/
+aws/.test-dist/
+aws/.aws-sam/
